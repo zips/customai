@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>customai</title>
+<style>
+  :root { --bg: #fafaf9; --card: #fff; --text: #1c1917; --muted: #78716c; --line: #e7e5e4; --accent: #2563eb; --me: #eff6ff; color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #0c0a09; --card: #1c1917; --text: #f5f5f4; --muted: #a8a29e; --line: #292524; --accent: #60a5fa; --me: #172554; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; min-height: 100vh; display: flex; flex-direction: column; padding: 24px 16px; }
+  h1 { margin: 0; font-size: 22px; }
+  .meta { color: var(--muted); font-size: 13px; margin: 2px 0 16px; }
+  #log { flex: 1; display: flex; flex-direction: column; gap: 12px; }
+  .msg { padding: 10px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--card); white-space: pre-wrap; word-break: break-word; }
+  .msg.user { background: var(--me); align-self: flex-end; max-width: 85%; }
+  .msg.error { border-color: #dc2626; color: #dc2626; }
+  .msg pre { background: var(--bg); padding: 8px; border-radius: 8px; overflow-x: auto; white-space: pre; }
+  .msg code { font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+  .sources { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .starters { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  button, textarea { font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+  button { padding: 8px 14px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  form { display: flex; gap: 8px; margin-top: 16px; position: sticky; bottom: 0; background: var(--bg); padding: 8px 0; }
+  textarea { flex: 1; padding: 10px; resize: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="name">customai</h1>
+  <div class="meta" id="meta"></div>
+  <div class="starters" id="starters"></div>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="input" rows="2" placeholder="Ask something" autofocus></textarea>
+    <button id="send" type="submit">Send</button>
+  </form>
+</main>
+<script>
+const history = [];
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const send = document.getElementById("send");
+
+// Text is always inserted as text, never as HTML: only code fences get their own elements.
+function render(target, text) {
+  target.textContent = "";
+  const parts = text.split("```");
+  parts.forEach((part, i) => {
+    if (i % 2 === 1) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = part.replace(/^[^\n]*\n/, "");
+      pre.appendChild(code);
+      target.appendChild(pre);
+    } else if (part) {
+      target.appendChild(document.createTextNode(part));
+    }
+  });
+}
+
+function bubble(kind, text) {
+  const div = document.createElement("div");
+  div.className = "msg " + kind;
+  render(div, text);
+  log.appendChild(div);
+  div.scrollIntoView({ block: "end" });
+  return div;
+}
+
+async function ask(question) {
+  question = question.trim();
+  if (!question || send.disabled) return;
+  document.getElementById("starters").textContent = "";
+  history.push({ role: "user", content: question });
+  bubble("user", question);
+  input.value = "";
+  send.disabled = true;
+  const reply = bubble("assistant", "...");
+  let answer = "";
+  let sources = [];
+  try {
+    const response = await fetch("api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: history }) });
+    if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {
+        const line = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        if (!line.startsWith("data: ")) continue;
+        const event = JSON.parse(line.slice(6));
+        if (event.type === "sources") sources = event.sources;
+        if (event.type === "delta") { answer += event.text; render(reply, answer); reply.scrollIntoView({ block: "end" }); }
+        if (event.type === "error") throw new Error(event.message);
+      }
+    }
+    if (!answer) render(reply, "(no answer)");
+    history.push({ role: "assistant", content: answer });
+    if (sources.length) {
+      const note = document.createElement("div");
+      note.className = "sources";
+      note.textContent = "Documents used: " + sources.join(", ");
+      reply.appendChild(note);
+    }
+  } catch (error) {
+    reply.className = "msg error";
+    render(reply, String(error.message || error));
+    history.pop();
+  } finally {
+    send.disabled = false;
+    input.focus();
+  }
+}
+
+document.getElementById("form").addEventListener("submit", (e) => { e.preventDefault(); ask(input.value); });
+input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(input.value); } });
+
+fetch("api/assistant").then((r) => r.json()).then((a) => {
+  document.title = a.name;
+  document.getElementById("name").textContent = a.name;
+  document.getElementById("meta").textContent = [a.description, a.model, a.documents + " documents"].filter(Boolean).join(" \u00b7 ");
+  const box = document.getElementById("starters");
+  for (const s of a.starters) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = s;
+    b.onclick = () => ask(s);
+    box.appendChild(b);
+  }
+});
+</script>
+</body>
+</html>
